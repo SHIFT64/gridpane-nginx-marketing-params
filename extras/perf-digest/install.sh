@@ -23,6 +23,7 @@ BIN="$ROOT/usr/local/bin"
 CONF="$ROOT/etc/s64-nginx-perf.conf"
 OC_CONF="$ROOT/etc/s64-opcache-alert.conf"
 CRON="$ROOT/etc/cron.d/s64-nginx-perf"
+EXCLUDE_DIR="$ROOT/etc/s64-nginx-perf.d"   # <site>.exclude, written by the admin, never by this script
 HIST="$ROOT/var/lib/s64-nginx-perf"
 SCRIPTS=(s64-nginx-perf.sh s64-slow-catch.sh)
 
@@ -108,6 +109,9 @@ cmd_status() {
   for s in $(conf_get SITES "$CONF"); do
     if [[ -f "$HIST/$s.csv" ]]; then echo "  $s: last report $(tail -1 "$HIST/$s.csv" | cut -d, -f1), $(grep -vc '^date' "$HIST/$s.csv") days of history"
     else echo "  $s: no history yet"; fi
+    if [[ -f "$EXCLUDE_DIR/$s.exclude" ]]; then
+      echo "    excluded from pages: $(sed 's/#.*//' "$EXCLUDE_DIR/$s.exclude" | xargs)"
+    fi
   done
   [[ $ok = 1 ]] && echo "OK" || { echo "PROBLEMS found"; return 1; }
 }
@@ -116,7 +120,7 @@ cmd_uninstall() {
   local f
   for f in "${SCRIPTS[@]}"; do rm -f "$BIN/$f"; done
   rm -f "$CRON"
-  echo "scripts and cron removed; kept $CONF and $HIST"
+  echo "scripts and cron removed; kept $CONF, $EXCLUDE_DIR and $HIST"
 }
 
 case "${1:-}" in

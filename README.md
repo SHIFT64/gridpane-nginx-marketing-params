@@ -107,7 +107,7 @@ Runs the sandbox test, the installer test and the extras test below (`./test.sh 
 
 `./test.sh --cache fcgi`, `--cache redis` or `--cache redis-legacy` runs one cache type only. When GridPane keeps its legacy Redis template next to the current one (`wp-redis-legacy.conf`), the default run tests it too (one database and the `nginx-cache:` prefix for every site, redirects stored as well). On a server without `redis-server` or the Redis nginx modules, the Redis part is skipped with a notice.
 
-**Extras.** `./test.sh extras` covers the two optional add-ons whose files depend on GridPane's log rotation: the [exact cache log](#exact-cache-log-optional-add-on) and the [perf digest](#nightly-perf-digest-to-discord-optional-add-on). It copies `extras/` into a throw-away root under `/tmp` (with `/etc/nginx`, `/etc/logrotate.d`, `/var/www`, `/var/log/nginx` and nginx's pid file moved into it) and writes its own log lines there: synthetic requests, not real traffic. 44 checks: the cache-log installer next to GridPane's logrotate v1 file (own rotation file installed, same settings as GridPane's access-log stanza, no overlapping pattern, GridPane's file not edited), re-install (byte-identical), a changed or lost rotation file, an older catch-all pattern that already matches the cache logs (rotation left to it), `--disable` and `--uninstall`; the digest and `s64-slow-catch.sh` on a day spread over the live log and rotated files of both naming schemes (`<log>.N.gz` and `<log>-YYYYMMDD-<epoch>.gz`); and the server's real `logrotate` binary rotating those logs with the installed file next to GridPane's v1 stanzas (a backlog over 10 MB, then the daily rotation), followed by the digest on the result; `?add-to-cart=` GETs counted as bots; and the digest installer's `--test`, with and without a day. It uses its own logrotate state file, signals no nginx and posts nothing to Discord. The digest part needs GNU `date`, the logrotate part the `logrotate` binary and root; where they are missing (a workstation), those parts are skipped with a notice (23 checks remain).
+**Extras.** `./test.sh extras` covers the two optional add-ons whose files depend on GridPane's log rotation: the [exact cache log](#exact-cache-log-optional-add-on) and the [perf digest](#nightly-perf-digest-to-discord-optional-add-on). It copies `extras/` into a throw-away root under `/tmp` (with `/etc/nginx`, `/etc/logrotate.d`, `/var/www`, `/var/log/nginx` and nginx's pid file moved into it) and writes its own log lines there: synthetic requests, not real traffic. 62 checks: the cache-log installer next to GridPane's logrotate v1 file (own rotation file installed, same settings as GridPane's access-log stanza, no overlapping pattern, GridPane's file not edited), re-install (byte-identical), a changed or lost rotation file, an older catch-all pattern that already matches the cache logs (rotation left to it), `--disable` and `--uninstall`; the digest and `s64-slow-catch.sh` on a day spread over the live log and rotated files of both naming schemes (`<log>.N.gz` and `<log>-YYYYMMDD-<epoch>.gz`); and the server's real `logrotate` binary rotating those logs with the installed file next to GridPane's v1 stanzas (a backlog over 10 MB, then the daily rotation), followed by the digest on the result; `?add-to-cart=` GETs counted as bots; excluded URI prefixes; and the p95 → p90 history migration and alerts; and the digest installer's `--test`, with and without a day. It uses its own logrotate state file, signals no nginx and posts nothing to Discord. The digest part needs GNU `date`, the logrotate part the `logrotate` binary and root; where they are missing (a workstation), those parts are skipped with a notice (23 checks remain).
 
 **It never touches the live nginx or the sites.** Run it after every GridPane update: if GridPane changes its template, the test catches it.
 
@@ -372,18 +372,31 @@ Without `DISCORD_WEBHOOK_URL` in the environment, the installer asks for the web
 - `/usr/local/bin/s64-nginx-perf.sh` and `s64-slow-catch.sh`. A changed old copy is kept as `<name>.bak-<date>`.
 - `/etc/s64-nginx-perf.conf` (mode 600): `SITES="…"` and `DISCORD_WEBHOOK_URL="…"`.
 - `/etc/cron.d/s64-nginx-perf`.
-- History in `/var/lib/s64-nginx-perf/<site>.csv`, used for the 7-day baseline. Alerts start on day 4.
+- History in `/var/lib/s64-nginx-perf/<site>.csv`, used for the 7-day baseline. Alerts start on day 4. Since the switch from p95 to p90, days recorded as p95 read `n/a` (originals in `<site>.csv.bak-pre-p90`).
+- `/etc/s64-nginx-perf.d/<site>.exclude` (optional, yours to create; never written or removed by the installer): see *Excluding pages* below.
 
 What the report shows:
 
 | row | what it is |
 |---|---|
-| `PAGES` | GET pages for people: no static files, `/wp-json/`, wp-admin / wp-login / ajax, bots (incl. link previews like `facebookexternalhit`, and every GET on an `?add-to-cart=` link: people add to cart by AJAX or POST, crawlers with a browser user agent follow the link) or uptime monitors. Times run until the last byte is sent, so slow clients and heavy HTML count. |
+| `PAGES` | GET pages for people: no static files, `/wp-json/`, wp-admin / wp-login / ajax, bots (incl. link previews like `facebookexternalhit`, Meta's `meta-webindexer`, and every GET on an `?add-to-cart=` link: people add to cart by AJAX or POST, crawlers with a browser user agent follow the link) or uptime monitors. Times run until the last byte is sent, so slow clients and heavy HTML count. |
 | `HIT` / `MISS` / `BYPASS` | page-cache split of `PAGES`. With the [exact cache log](#exact-cache-log-optional-add-on) enabled for the site (`Redis exact`), it is srcache's own verdict: `MISS` = cacheable, generated and stored. `BYPASS` = never cached, split into `cookie` (logged-in / cart session), `query`, `cart` (Do-Not-Cache page), `uri`. Without that log it is inferred from GridPane's log, and cookie bypasses then count as MISS. FastCGI sites use `$upstream_cache_status`. |
 | `non200` | 404 pages and redirects rendered by PHP (never cached) |
 | `bots` / `API` / `admin` | the traffic that is not pages |
-| `PHP` (backend) | every request that ran PHP, any kind incl. POST, with pure PHP time (no client download); overlaps the rows above and drives the PHP p95 alert |
+| `exclude` | pages taken out of `PAGES` by the site's exclude file (only shown when there is one) |
+| `PHP` (backend) | every request that ran PHP, any kind incl. POST, with pure PHP time (no client download); overlaps the rows above and drives the PHP p90 alert |
 | PHP time spent | PHP seconds per kind of traffic (pages, 404s, API, admin, bots, monitors, POST): shows what the PHP workers spent the day on |
+
+**Percentiles.** p50, p75, p90 and p99. The alerts compare p90 (pages, PHP, cache `MISS`) with the 7-day median. The times are nginx request times: do not compare the numbers one to one with tools that measure TTFB or browser timings.
+
+**Excluding pages.** Some URLs are slow by nature (PDF generators, exports) and would drown the numbers of the real pages. List their prefixes, one per line, in `/etc/s64-nginx-perf.d/<site>.exclude`; the next report picks them up:
+
+```text
+# product data sheets (PDF, generated by PHP)
+/karta-katalogowa/
+```
+
+A line matches from the start of the URI, as plain text (no regex). Lines without a leading `/`, and `/` alone, are ignored and named in the report. Matching requests leave `PAGES`, the cache split and the page / `MISS` alerts and get their own `exclude` row. They still count under `PHP`, 5xx and the top 5, so a real problem there stays visible. Bots on those URLs stay bots. The history keeps the numbers as they were counted that day: after changing the file, the 7-day median takes a week to catch up unless you re-run those days.
 
 **Rotated logs.** GridPane's logrotate runs every hour and rotates an access log once it is over 10 MB, so a day's requests can be spread over the live log and several rotated files. The digest (and `s64-slow-catch.sh`) reads the live log and every rotated file, under both names GridPane has used: numbered (`<site>.access.log.N.gz`) and, since its logrotate v1 of November 2026, dated (`<site>.access.log-YYYYMMDD-<epoch>.gz`). The same goes for the cache log. A rotation in the middle of the day, or one just before 23:59, loses no requests.
 

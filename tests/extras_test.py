@@ -389,18 +389,22 @@ def logrotate_scenarios(T, digest_ran):
 
 
 def classify_scenarios(T, digest_ran):
-    T.section("8. Digest: a GET on an ?add-to-cart= link is a crawler, not a page for a person")
+    T.section("8. Digest: crawlers behind a browser user agent are not pages for people")
     if not digest_ran:
         T.skip("needs the digest part above (GNU date)")
         return
     count = lambda out, label: int((re.search(r"%s (\d+)" % label, out) or [0, -1])[1])   # noqa: E731
+
+    def add(minute, uris, ua=UA):
+        """Append one request per URI (a cacheable page PHP rendered) to the live access and cache log."""
+        for log, line in ((SITE + ".access.log", access), (SITE + ".cache.log", lambda d, t, u: cache(d, t, u, "MISS"))):
+            with open(os.path.join(T.log, log), "a") as f:
+                f.write("".join(line(DAY, "15:%02d:00" % (minute + i), u).replace(UA, ua) for i, u in enumerate(uris)))
+
     _, _, miss0, out = T.digest()
     pages0, bots0 = count(out, "pages"), count(out, "bots")
     # browser user agent on all three; only the first two carry the add-to-cart parameter
-    uris = ["/produkt/soap/?add-to-cart=12", "/kategoria/soap/?per_page=6&add-to-cart=12", "/?s=add-to-cart"]
-    for log, line in ((SITE + ".access.log", access), (SITE + ".cache.log", lambda d, t, u: cache(d, t, u, "MISS"))):
-        with open(os.path.join(T.log, log), "a") as f:
-            f.write("".join(line(DAY, "15:0%d:00" % i, u) for i, u in enumerate(uris)))
+    add(0, ["/produkt/soap/?add-to-cart=12", "/kategoria/soap/?per_page=6&add-to-cart=12", "/?s=add-to-cart"])
     _, _, miss, out = T.digest()
     pages, bots = count(out, "pages"), count(out, "bots")
     T.check("the two add-to-cart GETs count as bots", bots == bots0 + 2, "bots %s -> %s\n%s" % (bots0, bots, out[-1500:]))
@@ -408,10 +412,76 @@ def classify_scenarios(T, digest_ran):
             "pages %s -> %s\n%s" % (pages0, pages, out[-1500:]))
     T.check("the cache split leaves them out too (MISS grows by the one page only)", miss == miss0 + 1,
             "MISS %s -> %s\n%s" % (miss0, miss, out[-1500:]))
+    # Meta's second crawler: a browser user agent with no "bot" / "crawl" in it, on an ordinary URL
+    add(10, ["/produkt/soap/"], UA + " (compatible; meta-webindexer/1.1)")
+    _, _, miss2, out = T.digest()
+    T.check("a page fetched by meta-webindexer counts as a bot, in the requests and in the cache split",
+            (count(out, "bots"), count(out, "pages"), miss2) == (bots + 1, pages, miss),
+            "bots %s -> %s, pages %s -> %s, MISS %s -> %s\n%s" % (bots, count(out, "bots"), pages, count(out, "pages"), miss, miss2, out[-1500:]))
+
+
+def exclude_scenarios(T, digest_ran):
+    T.section("9. Digest: excluded URI prefixes of one site, p90, and the switch of the history from p95")
+    if not digest_ran:
+        T.skip("needs the digest part above (GNU date)")
+        return
+    count = lambda out, label: int((re.search(r"%s (\d+)" % label, out) or [0, -1])[1])   # noqa: E731
+    row = lambda out, label: int((re.search(r"(?m)^%s +(\d+)" % label, out) or [0, -1])[1])   # noqa: E731
+    xfile = os.path.join(T.d, "etc/s64-nginx-perf.d", SITE + ".exclude")
+    csv = os.path.join(T.hist, SITE + ".csv")
+    uris = ["/karta/a/", "/karta/b/?x=1", "/nie/karta/", "/karta-inna/", "/karta/c/?add-to-cart=1"]
+    for log, line in ((SITE + ".access.log", access), (SITE + ".cache.log", lambda d, t, u: cache(d, t, u, "MISS"))):
+        with open(os.path.join(T.log, log), "a") as f:
+            f.write("".join(line(DAY, "16:0%d:00" % i, u) for i, u in enumerate(uris)))
+    total0, _, miss0, out = T.digest()
+    pages0, bots0, php0 = count(out, "pages"), count(out, "bots"), row(out, "PHP")
+    T.check("no exclude file: no exclude row, no exclude note", "Excluded from PAGES" not in out and row(out, "exclude") == -1, out[-1500:])
+
+    os.makedirs(os.path.dirname(xfile))
+    write(xfile + ".other", "/nie/\n")
+    write(os.path.join(os.path.dirname(xfile), "other.test.exclude"), "/nie/\n")
+    write(xfile, "# data sheets\n\n  /karta/   # PDF\r\n/\nnie/karta\n/a.b*\\n/")
+    total, _, miss, out = T.digest()
+    T.check("the two pages under the prefix leave PAGES and get their own row",
+            count(out, "pages") == pages0 - 2 and row(out, "exclude") == 2, out[-1800:])
+    T.check("a prefix matches from the start of the URI only; another site's file does not apply",
+            count(out, "pages") == pages0 - 2, out[-1500:])
+    T.check("the cache split leaves them out too (MISS -2)", miss == miss0 - 2, "MISS %s -> %s" % (miss0, miss))
+    T.check("a bot under the prefix stays a bot", count(out, "bots") == bots0, out[-1500:])
+    T.check("requests and the PHP row still count them", total == total0 and row(out, "PHP") == php0, out[-1500:])
+    T.check("comments, blanks and CRLF are tolerated; '/' and a line without a leading '/' are ignored and reported",
+            "ignored, not a path prefix: `/` · `nie/karta`" in out, out[-1800:])
+    os.remove(xfile)
+    _, _, miss, out = T.digest()
+    T.check("file removed: same numbers as before", (count(out, "pages"), miss) == (pages0, miss0), out[-1500:])
+
+    T.check("the table shows p50 p75 p90 p99 and nothing says p95",
+            re.search(r"p50 +p75 +p90 +p99", out) and "p95" not in out, out[-1500:])
+    hdr = read(csv).splitlines()[0]
+    T.check("history header", hdr == "date,total,get_p50,get_p75,get_p90,get_p99,php_p90,err5xx,hit_pct,miss_p90", hdr)
+
+    prev = lambda i: (DAY - datetime.timedelta(days=i)).isoformat()   # noqa: E731
+    old = ("date,total,get_p50,get_p75,get_p95,get_p99,php_p95,err5xx,hit_pct,miss_p95\n"
+           + "".join("%s,100,0.1,0.2,0.0%d,0.9,0.01,3,20.5,0.01\n" % (prev(i), i) for i in (4, 3, 2, 1)))
+    write(csv, old)
+    _, _, _, out = T.digest()
+    lines = read(csv).splitlines()
+    T.check("p95 history: header switched, p95 values n/a, every other value kept",
+            lines[0] == hdr and lines[1] == prev(4) + ",100,0.1,0.2,n/a,0.9,n/a,3,20.5,n/a" and len(lines) == 6, read(csv))
+    T.check("...the original is kept as .bak-pre-p90", read(csv + ".bak-pre-p90") == old)
+    T.check("...and old p95 values raise no alert against p90", "performance degraded" not in out and "Baseline" in out, out[-1500:])
+    write(csv, "date,total,get_p50,get_p95,get_p99,php_p95,err5xx\n%s,100,0.1,0.5,0.9,0.4,3\n" % prev(1))
+    T.digest()
+    T.check("the oldest 7-column layout migrates all the way",
+            read(csv).splitlines()[:2] == [hdr, prev(1) + ",100,0.1,n/a,n/a,0.9,n/a,3,n/a,n/a"], read(csv))
+    for name, g, ph, m in (("pages", "0.01", "n/a", "n/a"), ("PHP", "n/a", "0.01", "n/a"), ("MISS", "n/a", "n/a", "0.01")):
+        write(csv, hdr + "\n" + "".join("%s,100,0.01,0.01,%s,0.02,%s,0,20.5,%s\n" % (prev(i), g, ph, m) for i in (4, 3, 2, 1)))
+        _, _, _, out = T.digest()
+        T.check("%s p90 clearly over its own median turns the report red" % name, "performance degraded" in out, out[-1500:])
 
 
 def digest_installer_scenarios(T, digest_ran):
-    T.section("9. Digest installer: --test prints the report of today or of a given day, saves and posts nothing")
+    T.section("10. Digest installer: --test prints the report of today or of a given day, saves and posts nothing")
     if not digest_ran:
         T.skip("needs the digest part above (GNU date)")
         return
@@ -440,6 +510,7 @@ def main():
             digest_ran = digest_scenarios(T)
             logrotate_scenarios(T, digest_ran)
             classify_scenarios(T, digest_ran)
+            exclude_scenarios(T, digest_ran)
             digest_installer_scenarios(T, digest_ran)
         except (OSError, subprocess.SubprocessError, AssertionError) as e:   # a broken script can leave
             T.check("test run completed", False, "%s: %s" % (e.__class__.__name__, e))   # files missing
