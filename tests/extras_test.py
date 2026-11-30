@@ -488,7 +488,7 @@ def digest_installer_scenarios(T, digest_ran):
     scripts = ("s64-nginx-perf.sh", "s64-slow-catch.sh")
     rc, out = T.digest_installer(SITE)
     T.check("install: exit code 0, both scripts in place",
-            rc == 0 and all(os.access(os.path.join(T.d, "usr/local/bin", f), os.X_OK) for f in scripts), out[-800:])
+            rc == 0 and all(os.stat(os.path.join(T.d, "usr/local/bin", f)).st_mode & 0o777 == 0o755 for f in scripts), out[-800:])
     total = T.digest()[0]
     rc, out = T.digest_installer("--test", DAY.isoformat())
     T.check("--test %s: exit code 0, the report of that day with all its %s requests" % (DAY.isoformat(), total),
