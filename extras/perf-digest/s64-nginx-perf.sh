@@ -17,25 +17,32 @@
 #          (override possible in s64-nginx-perf.conf).
 #
 # One Discord message per site, two embeds: the digest (red = degradation:
-# GET/PHP p95 > 1.5x the 7-day median and >100 ms worse, or 5xx >= 10 and >1%;
+# GET/PHP p90 > 1.5x the 7-day median and >100 ms worse, or 5xx >= 10 and >1%;
 # green = healthy day; blue = baseline still building) + a "top 5 slowest PHP
 # requests" embed (deduped by URI). Sites with a page cache also get a
 # HIT/MISS/BYPASS split of customer pages (exact from <site>.cache.log when
-# the s64cache log is enabled, else inferred), and MISS p95 joins the
+# the s64cache log is enabled, else inferred), and MISS p90 joins the
 # degradation check. get_p* in the history = customer pages (since 2026-10-26;
 # before that all GETs incl. wp-json / bots).
 # History: /var/lib/s64-nginx-perf/<site>.csv
-# (date,total,get_p50,get_p75,get_p95,get_p99,php_p95,err5xx,hit_pct,miss_p95;
+# (date,total,get_p50,get_p75,get_p90,get_p99,php_p90,err5xx,hit_pct,miss_p90;
 # older 7/8-column files are migrated in place, backups kept as
-# <site>.csv.bak-pre-p75 / <site>.csv.bak-pre-cache).
+# <site>.csv.bak-pre-p75 / <site>.csv.bak-pre-cache / <site>.csv.bak-pre-p90;
+# days recorded as p95 read n/a and are left out of the baseline).
+# Exclusions: /etc/s64-nginx-perf.d/<site>.exclude, one URI prefix per line
+# (plain text from the start of the URI, "#" comments): matching PAGES move to
+# their own "exclude" row and out of the page alerts; PHP, 5xx and the top 5
+# still include them.
 # S64_DRY_RUN=1 prints the embeds instead of posting to Discord; S64_HIST_DIR /
-# S64_CATCH override the history dir and the s64-slow-catch.sh path, S64_DATE
+# S64_CATCH / S64_EXCLUDE_DIR override the history dir, the s64-slow-catch.sh path
+# and the exclusions dir, S64_DATE
 # (YYYY-MM-DD) analyses another day still present in the logs (testing).
 
 set -u
 CONF=/etc/s64-nginx-perf.conf
 OC_CONF=/etc/s64-opcache-alert.conf
 HIST_DIR="${S64_HIST_DIR:-/var/lib/s64-nginx-perf}"
+EXCLUDE_DIR="${S64_EXCLUDE_DIR:-/etc/s64-nginx-perf.d}"   # optional <site>.exclude files
 CATCH="${S64_CATCH:-/usr/local/bin/s64-slow-catch.sh}"   # optional slow-request companion analysis
 
 [ -f "$OC_CONF" ] && . "$OC_CONF"
@@ -112,6 +119,21 @@ ms() { # seconds -> "123 ms" / "1.23 s" (passes "n/a" through)
     awk -v s="$1" 'BEGIN{ if (s >= 1) printf "%.2f s", s; else printf "%.0f ms", s*1000 }'
 }
 
+load_excludes() { # $1 = site -> EXCLUDES (valid prefixes), EXCLUDES_BAD (ignored lines), one per line
+    local line
+    EXCLUDES=""; EXCLUDES_BAD=""
+    [ -f "$EXCLUDE_DIR/$1.exclude" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        line=$(printf '%s' "$line" | tr -d '[:space:]')
+        case "$line" in
+            "")   ;;
+            /?*)  EXCLUDES+="${EXCLUDES:+$'\n'}$line" ;;
+            *)    EXCLUDES_BAD+="${EXCLUDES_BAD:+$'\n'}$line" ;;   # no leading "/", or "/" = the whole site
+        esac
+    done < "$EXCLUDE_DIR/$1.exclude"
+}
+
 [ -z "$SITES" ] && { echo "s64-nginx-perf: no SITES configured in $CONF"; exit 0; }
 
 for site in $SITES; do
@@ -134,6 +156,7 @@ for site in $SITES; do
             *)    grep  -hF "[$TODAY_TAG" "$f" >> "$tmp/lines" 2>/dev/null || true ;;
         esac
     done
+    load_excludes "$site"; export EXCLUDES   # read by kind() from ENVIRON (-v would eat backslashes)
     total=$(wc -l < "$tmp/lines")
     if [ "$total" -eq 0 ]; then
         send_embeds "⚠️ $site — empty log" "$C_RED" "0 requests in today's log — site is dead or the log is wrong." "" "" ""
@@ -142,6 +165,8 @@ for site in $SITES; do
 
     # Every GET is sorted into one kind; only PAGE (what customers see) feeds
     # the "pages" percentiles and the cache split:
+    #   EXCL  = would be a PAGE, but its URI starts with one of the site's
+    #           excluded prefixes (last check: a bot there is still a BOT)
     #   ""    = left out: not GET, nginx-answered denials (401 basic-auth /
     #           Prometheus, 403, 412 = GridPane 7G WAF, 444) and static assets
     #           (~0 ms, would drag percentiles to zero). Source maps (.map)
@@ -162,7 +187,8 @@ for site in $SITES; do
     # experience. All of them still count under PHP when PHP ran.
     MON='uptime-kuma|uptimerobot|betteruptime|better uptime|pingdom|statuscake|site24x7'
     BOT='bot|crawl|spider|slurp|preview|externalhit|facebookcatalog|meta-external|meta-webindexer|bytespider|gptbot|claude|perplexity|python|curl|wget|go-http|okhttp|java/|headless|lighthouse|scrapy|ahrefs|semrush|productfinder'
-    KIND='function kind(m, st, u, ua) {
+    KIND='BEGIN { nx = split(ENVIRON["EXCLUDES"], xp, "\n") }
+    function kind(m, st, u, ua,   i) {
         if (m != "GET" || st ~ /^(401|403|412|444)$/) return ""
         if (u ~ /\.(css|js|mjs|map|png|jpe?g|webp|avif|svg|woff2?|ttf|otf|eot|ico|gif|mp4|webm|pdf|txt|xml|json)(\?|$)/) return ""
         ua = tolower(ua)
@@ -170,6 +196,7 @@ for site in $SITES; do
         if (u ~ /^\/wp-json(\/|$)/ || u ~ /[?&]rest_route=/) return "API"
         if (u ~ /^\/(wp-admin\/|wp-login\.php|xmlrpc\.php|wp-cron\.php)/ || u ~ /[?&]wc-ajax=/) return "ADMIN"
         if (ua == "" || ua == "-" || ua ~ bot || u ~ /[?&]add-to-cart=/) return "BOT"
+        for (i = 1; i <= nx; i++) if (index(u, xp[i]) == 1) return "EXCL"
         return "PAGE"
     }'
     # pages -> raw PAGE lines; kinds -> "KIND status php_time request_time" for
@@ -184,16 +211,16 @@ for site in $SITES; do
         }' "$tmp/lines" > "$tmp/kinds"
     [ -f "$tmp/pages" ] || : > "$tmp/pages"
     monitors=$(awk '$1=="MON"' "$tmp/kinds" | wc -l)
-    for k in BOT API ADMIN; do
+    for k in BOT API ADMIN EXCL; do
         awk -v k="$k" '$1==k {print $4}' "$tmp/kinds" | sort -n > "$tmp/k_$k"
     done
     awk '{print $12}' "$tmp/pages" | sort -n > "$tmp/get"
     awk '$4+0==$4 {print $4}' "$tmp/lines" | sort -n > "$tmp/php"
     # where PHP time went (seconds per kind)
     php_spent=$(awk '$3+0==$3 {s[$1]+=$3}
-        END{ split("PAGE non200 API ADMIN BOT MON other", o, " ")
-             split("pages 404/redirects API admin bots monitors POST/other", l, " ")
-             for (i=1; i<=7; i++) if (s[o[i]] >= 1) out = out sprintf("%s%s %.0f s", (out ? " · " : ""), l[i], s[o[i]])
+        END{ split("PAGE non200 EXCL API ADMIN BOT MON other", o, " ")
+             split("pages 404/redirects excluded API admin bots monitors POST/other", l, " ")
+             for (i=1; i<=8; i++) if (s[o[i]] >= 1) out = out sprintf("%s%s %.0f s", (out ? " · " : ""), l[i], s[o[i]])
              print out }' "$tmp/kinds")
 
     # ── page cache split of PAGE requests ────────────────────────
@@ -225,7 +252,7 @@ for site in $SITES; do
         done
         [ -s "$tmp/clines" ] && cache_mode="Redis exact"
     fi
-    hit_pct="n/a"; miss_p95="n/a"; cache_since=""
+    hit_pct="n/a"; miss_p90="n/a"; cache_since=""
     if [ "$cache_mode" = "Redis exact" ]; then
         # s64cache line, split on '"':  $1 = time ip method status request_time
         # fetch store skip=.. dnc=.. bytes · $2 = uri · $4 = php time · $6 = ua
@@ -274,14 +301,14 @@ for site in $SITES; do
         c_non=$(wc -l < "$tmp/c_NON200")
         share() { awk -v n="$1" -v t="$c_all" 'BEGIN{ if (t==0) print "n/a"; else printf "%.0f%%", n/t*100 }'; }
         [ "$c_all" -gt 0 ] && hit_pct=$(awk -v n="$c_hit" -v t="$c_all" 'BEGIN{printf "%.1f", n/t*100}')
-        miss_p95=$(pctl "$tmp/c_MISS" 95)
+        miss_p90=$(pctl "$tmp/c_MISS" 90)
     fi
 
     gets=$(wc -l < "$tmp/get")
     php_n=$(wc -l < "$tmp/php")
     get_p50=$(pctl "$tmp/get" 50); get_p75=$(pctl "$tmp/get" 75)
-    get_p95=$(pctl "$tmp/get" 95); get_p99=$(pctl "$tmp/get" 99)
-    php_p95=$(pctl "$tmp/php" 95)
+    get_p90=$(pctl "$tmp/get" 90); get_p99=$(pctl "$tmp/get" 99)
+    php_p90=$(pctl "$tmp/php" 90)
     err5=$(awk '$10 ~ /^5[0-9][0-9]$/' "$tmp/lines" | wc -l)
     e499=$(awk '$10 == 499' "$tmp/lines" | wc -l)
     blocked=$(awk '$10 ~ /^(401|403|412|444)$/' "$tmp/lines" | wc -l)
@@ -304,7 +331,8 @@ for site in $SITES; do
     # ── history: replace today's row, append fresh ───────────────
     hist="$HIST_DIR/$site.csv"
     HDR8="date,total,get_p50,get_p75,get_p95,get_p99,php_p95,err5xx"
-    HDR="$HDR8,hit_pct,miss_p95"
+    HDR_P95="$HDR8,hit_pct,miss_p95"
+    HDR="date,total,get_p50,get_p75,get_p90,get_p99,php_p90,err5xx,hit_pct,miss_p90"
     [ -f "$hist" ] || echo "$HDR" > "$hist"
     if [ "$(head -1 "$hist")" = "date,total,get_p50,get_p95,get_p99,php_p95,err5xx" ]; then
         # pre-p75 layout: insert an n/a get_p75 column after get_p50
@@ -315,13 +343,19 @@ for site in $SITES; do
     if [ "$(head -1 "$hist")" = "$HDR8" ]; then
         # pre-cache layout: append n/a hit_pct / miss_p95 columns
         cp "$hist" "$hist.bak-pre-cache"
-        awk -F, -v OFS=, -v hdr="$HDR" 'NR==1{print hdr; next} NF==8{$0=$0 OFS "n/a" OFS "n/a"} {print}' "$hist" > "$hist.new" \
+        awk -F, -v OFS=, -v hdr="$HDR_P95" 'NR==1{print hdr; next} NF==8{$0=$0 OFS "n/a" OFS "n/a"} {print}' "$hist" > "$hist.new" \
+            && mv "$hist.new" "$hist"
+    fi
+    if [ "$(head -1 "$hist")" = "$HDR_P95" ]; then
+        # p95 layout: a p95 is not a p90, so the old values become n/a (backup keeps them)
+        cp "$hist" "$hist.bak-pre-p90"
+        awk -F, -v OFS=, -v hdr="$HDR" 'NR==1{print hdr; next} {$5="n/a"; $7="n/a"; $10="n/a"; print}' "$hist" > "$hist.new" \
             && mv "$hist.new" "$hist"
     fi
     grep -v "^$TODAY," "$hist" > "$hist.new" && mv "$hist.new" "$hist"
-    echo "$TODAY,$total,$get_p50,$get_p75,$get_p95,$get_p99,$php_p95,$err5,$hit_pct,$miss_p95" >> "$hist"
+    echo "$TODAY,$total,$get_p50,$get_p75,$get_p90,$get_p99,$php_p90,$err5,$hit_pct,$miss_p90" >> "$hist"
 
-    # baseline: median of get_p95 / php_p95 / miss_p95 over the last 7 recorded days (excl. today)
+    # baseline: median of get_p90 / php_p90 / miss_p90 over the last 7 recorded days (excl. today)
     base_get=$(grep -v "^date\|^$TODAY," "$hist" | tail -7 | cut -d, -f5 | grep -v n/a | sort -n)
     base_php=$(grep -v "^date\|^$TODAY," "$hist" | tail -7 | cut -d, -f7 | grep -v n/a | sort -n)
     base_miss=$(grep -v "^date\|^$TODAY," "$hist" | tail -7 | cut -d, -f10 | grep -v n/a | sort -n)
@@ -338,15 +372,15 @@ for site in $SITES; do
         awk -v t="$1" -v m="$2" 'BEGIN{ print (t > m*1.5 && t-m > 0.1) ? 1 : 0 }'
     }
 
-    d_get=$(cmp_pct "$get_p95" "$med_get"); d_php=$(cmp_pct "$php_p95" "$med_php")
-    d_miss=$(cmp_pct "$miss_p95" "$med_miss")
+    d_get=$(cmp_pct "$get_p90" "$med_get"); d_php=$(cmp_pct "$php_p90" "$med_php")
+    d_miss=$(cmp_pct "$miss_p90" "$med_miss")
     bad=0; desc=""
-    [ "$(worse "$get_p95" "$med_get")" = "1" ] \
-        && { bad=1; desc+="• Pages p95 **$(ms "$get_p95")** vs median $(ms "$med_get") (**$d_get**)"$'\n'; }
-    [ "$(worse "$php_p95" "$med_php")" = "1" ] \
-        && { bad=1; desc+="• PHP p95 **$(ms "$php_p95")** vs median $(ms "$med_php") (**$d_php**)"$'\n'; }
-    [ "$(worse "$miss_p95" "$med_miss")" = "1" ] \
-        && { bad=1; desc+="• Cache MISS p95 **$(ms "$miss_p95")** vs median $(ms "$med_miss") (**$d_miss**)"$'\n'; }
+    [ "$(worse "$get_p90" "$med_get")" = "1" ] \
+        && { bad=1; desc+="• Pages p90 **$(ms "$get_p90")** vs median $(ms "$med_get") (**$d_get**)"$'\n'; }
+    [ "$(worse "$php_p90" "$med_php")" = "1" ] \
+        && { bad=1; desc+="• PHP p90 **$(ms "$php_p90")** vs median $(ms "$med_php") (**$d_php**)"$'\n'; }
+    [ "$(worse "$miss_p90" "$med_miss")" = "1" ] \
+        && { bad=1; desc+="• Cache MISS p90 **$(ms "$miss_p90")** vs median $(ms "$med_miss") (**$d_miss**)"$'\n'; }
     awk -v e="$err5" -v t="$total" 'BEGIN{ exit !(e >= 10 && e/t > 0.01) }' \
         && { bad=1; desc+="• 5xx errors: **$err5** (${err5_pct}%)"$'\n'; }
 
@@ -360,9 +394,9 @@ for site in $SITES; do
     }
     trow() { # $1 label, $2 count, $3 share, $4 sorted file
         printf '%-7s %6s %4s %6s %6s %6s %6s\n' "$1" "$2" "$3" \
-            "$(msc "$(pctl "$4" 50)")" "$(msc "$(pctl "$4" 75)")" "$(msc "$(pctl "$4" 95)")" "$(msc "$(pctl "$4" 99)")"
+            "$(msc "$(pctl "$4" 50)")" "$(msc "$(pctl "$4" 75)")" "$(msc "$(pctl "$4" 90)")" "$(msc "$(pctl "$4" 99)")"
     }
-    tbl=$(printf '%-7s %6s %4s %6s %6s %6s %6s\n' "" "req" "" "p50" "p75" "p95" "p99")
+    tbl=$(printf '%-7s %6s %4s %6s %6s %6s %6s\n' "" "req" "" "p50" "p75" "p90" "p99")
     tbl+=$'\n'$(trow "PAGES" "$gets" "" "$tmp/get")
     tname="Response times"
     tnote="_PAGES = GET pages for people (no static, API, wp-admin/login, bots, monitors); times run until the last byte is sent, so slow clients and big HTML add to them_"
@@ -390,12 +424,19 @@ for site in $SITES; do
     tbl+=$'\n'$(trow "bots" "$bots" "" "$tmp/k_BOT")
     tbl+=$'\n'$(trow "API" "$api_n" "" "$tmp/k_API")
     tbl+=$'\n'$(trow "admin" "$(wc -l < "$tmp/k_ADMIN")" "" "$tmp/k_ADMIN")
+    [ -n "$EXCLUDES" ] && tbl+=$'\n'$(trow "exclude" "$(wc -l < "$tmp/k_EXCL")" "" "$tmp/k_EXCL")
     tbl+=$'\n'"── backend (every request that ran PHP)"
     tbl+=$'\n'$(trow "PHP" "$php_n" "" "$tmp/php")
     tnote+=$'\n'"_PHP = pure PHP time (no client download) of everything that ran PHP: pages, 404s, API, admin, bots, POST — overlaps the rows above_"
     # table and legend as separate fields: Discord caps a field value at 1024 chars
     fields+="${tname}${RS}"'```'$'\n'"${tbl}"$'\n''```'"${FS}"
     fields+="How to read it${RS}${tnote}${FS}"
+    if [ -n "$EXCLUDES$EXCLUDES_BAD" ]; then
+        xnote=""
+        [ -n "$EXCLUDES" ] && xnote="\`${EXCLUDES//$'\n'/\` · \`}\`"
+        [ -n "$EXCLUDES_BAD" ] && xnote+="${xnote:+$'\n'}⚠️ ignored, not a path prefix: \`${EXCLUDES_BAD//$'\n'/\` · \`}\`"
+        fields+="Excluded from PAGES (still in PHP, 5xx, top 5)${RS}${xnote}${FS}"
+    fi
     [ -n "$php_spent" ] && fields+="PHP time spent${RS}${php_spent}${FS}"
     stat=$(printf '%-28s %6s  %s\n' "5xx errors" "$err5" "${err5_pct}%")
     stat+=$'\n'$(printf '%-28s %6s  %s\n' "499 client gave up" "$e499" "${e499_pct}%")
@@ -406,14 +447,14 @@ for site in $SITES; do
         title="🔴 $site — performance degraded today ($TODAY)"
         color=$C_RED
     elif [ "$med_get" = "n/a" ]; then
-        days=$(grep -vc "^date" "$hist")
+        days=$(grep -v "^date" "$hist" | cut -d, -f5 | grep -vc n/a)   # days with a p90
         title="📊 $site — $TODAY"
         color=$C_BLUE
         fields+="Baseline${RS}building (day $days — threshold alerts start on day 4)${FS}"
     else
         title="📊 $site — $TODAY"
         color=$C_GREEN
-        fields+="vs 7-day median${RS}Pages p95 $d_get · PHP p95 $d_php ✅${FS}"
+        fields+="vs 7-day median${RS}Pages p90 $d_get · PHP p90 $d_php ✅${FS}"
     fi
 
     # ── embed 2: top 5 slowest PHP requests ──────────────────────
